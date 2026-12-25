@@ -1,13 +1,13 @@
 import { LazyStore } from "@tauri-apps/plugin-store";
 import { BaseDirectory, copyFile, exists, mkdir } from "@tauri-apps/plugin-fs";
-import defaultPrompts from "../../public/prompts.json";
+import defaultPrompts from "../public/prompts.json";
 import { DEFAULT_SETTINGS, type PromptDocument, type UserData } from "../types/prompt";
 import { parsePromptDocument } from "./validation";
 import { createStoreQueue } from "./serial-store";
 
 export type ManagedUserData = UserData & { deletedPromptIds?: string[] };
 export type UserMutation = (current: ManagedUserData) => ManagedUserData;
-const store = new LazyStore("user-data.json", { autoSave: false });
+const store = new LazyStore("user-data.json", { defaults: {}, autoSave: false });
 const queue = createStoreQueue(store);
 let urlRevision = 0;
 
