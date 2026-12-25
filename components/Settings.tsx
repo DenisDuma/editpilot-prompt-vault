@@ -5,7 +5,7 @@ interface Props {
   settings: SettingsType;
   syncing: boolean;
   syncMessage: string;
-  onChange: (settings: SettingsType) => void;
+  onChange: (patch: Partial<SettingsType>) => void;
   onSync: () => void;
   onUpdate: () => void;
   onImport: () => void;
@@ -14,7 +14,7 @@ interface Props {
 }
 
 export function Settings(props: Props) {
-  const set = <K extends keyof SettingsType>(key: K, value: SettingsType[K]) => props.onChange({ ...props.settings, [key]: value });
+  const set = <K extends keyof SettingsType>(key: K, value: SettingsType[K]) => props.onChange({ [key]: value } as Pick<SettingsType, K>);
   return (
     <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && props.onClose()}>
       <section className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
@@ -28,7 +28,8 @@ export function Settings(props: Props) {
         <div className="settings-section">
           <h3>Date locale</h3>
           <p>Favoritele, setările și prompturile tale sunt separate de biblioteca inclusă și primesc backup local automat.</p>
-          <div className="button-row"><button className="secondary-button" onClick={props.onImport}><Upload size={16} /> Importă JSON</button><button className="secondary-button" onClick={props.onExport}><Download size={16} /> Exportă JSON</button></div>
+          <p>Exportul JSON include numai prompturile personale și personalizate, nu eliminările, favoritele sau setările.</p>
+          <div className="button-row"><button className="secondary-button" onClick={props.onImport}><Upload size={16} /> Importă JSON</button><button className="secondary-button" onClick={props.onExport}><Download size={16} /> Exportă prompturile personale</button></div>
         </div>
         <div className="settings-section">
           <h3>Fereastră și actualizări</h3>

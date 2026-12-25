@@ -8,10 +8,10 @@ import { Logo } from "./components/Logo";
 import { PromptCard } from "./components/PromptCard";
 import { PromptEditor } from "./components/PromptEditor";
 import { Settings } from "./components/Settings";
-import { createBackup, loadBuiltins, loadUserData, saveBuiltins, saveUserData } from "./lib/storage";
+import { applySync, beginSync, createBackup, loadBuiltins, loadUserData, saveUserData, type ManagedUserData, type UserMutation } from "./lib/storage";
 import { exportPrompts, importPrompts } from "./lib/files";
 import { syncPrompts } from "./lib/sync";
-import { BUILTIN_CATEGORIES, type PromptDocument, type PromptItem, type UserData, type ViewCategory } from "./types/prompt";
+import { type PromptDocument, type PromptItem, type UserData, type ViewCategory } from "./types/prompt";
 
 const categories: { name: ViewCategory; label: string; icon: React.ReactNode }[] = [
   { name: "Audio", label: "Audio", icon: <AudioLines /> },
@@ -25,7 +25,7 @@ const categories: { name: ViewCategory; label: string; icon: React.ReactNode }[]
 
 export default function App() {
   const [builtins, setBuiltins] = useState<PromptDocument | null>(null);
-  const [user, setUser] = useState<UserData | null>(null);
+  const [user, setUser] = useState<ManagedUserData | null>(null);
   const [category, setCategory] = useState<ViewCategory>("Audio");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
@@ -34,6 +34,7 @@ export default function App() {
   const [toast, setToast] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState("");
+  const syncLock = useRef(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const toastTimer = useRef<number | undefined>(undefined);
 
@@ -43,32 +44,37 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToast(""), 2200);
   }, []);
 
-  const persist = useCallback(async (next: UserData) => {
+  const persist = useCallback(async (update: UserMutation) => {
+    const next = await saveUserData(update);
     setUser(next);
-    await saveUserData(next);
+    return next;
   }, []);
 
-  const runSync = useCallback(async (quiet = false, sourceUser?: UserData, sourceBuiltins?: PromptDocument) => {
-    const currentUser = sourceUser ?? user;
-    const currentBuiltins = sourceBuiltins ?? builtins;
-    if (!currentUser || !currentBuiltins || syncing) return;
+  const reportError = (error: unknown) => notify(error instanceof Error ? error.message : String(error));
+
+  const runSync = useCallback(async (quiet = false) => {
+    if (syncLock.current) return;
+    syncLock.current = true;
     setSyncing(true);
     setSyncMessage("");
     try {
-      const result = await syncPrompts(currentUser.settings.promptsUrl, currentBuiltins);
-      const now = new Date().toISOString();
-      const nextUser = { ...currentUser, settings: { ...currentUser.settings, lastSynced: now } };
-      setBuiltins(result.document);
-      await saveBuiltins(result.document);
-      await persist(nextUser);
+      const source = await beginSync();
+      const result = await syncPrompts(source.url, source.document);
+      const committed = await applySync(source, result.document);
+      if (!committed) {
+        setSyncMessage("Rezultat ignorat: URL-ul de sincronizare s-a schimbat.");
+        return;
+      }
+      setBuiltins(committed.document);
+      setUser(committed.user);
       setSyncMessage(`${result.added} noi, ${result.updated} actualizate`);
       if (!quiet) notify("Sincronizare finalizată");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Sincronizarea a eșuat.";
-      setSyncMessage(`Offline sau eroare: ${message} Copia locală este disponibilă.`);
-      if (!quiet) notify("Nu s-a putut sincroniza. Folosim copia locală.");
-    } finally { setSyncing(false); }
-  }, [user, builtins, syncing, persist, notify]);
+      setSyncMessage(`Eroare: ${message}`);
+      if (!quiet) notify(message);
+    } finally { syncLock.current = false; setSyncing(false); }
+  }, [notify]);
 
   useEffect(() => {
     Promise.all([loadBuiltins(), loadUserData()]).then(([loadedBuiltins, loadedUser]) => {
@@ -76,8 +82,8 @@ export default function App() {
       setBuiltins(loadedBuiltins);
       setUser(loadedUser);
       getCurrentWindow().setAlwaysOnTop(loadedUser.settings.alwaysOnTop).catch(console.error);
-      createBackup();
-      if (loadedUser.settings.autoSync) window.setTimeout(() => runSync(true, loadedUser, loadedBuiltins), 250);
+      void createBackup().catch(reportError);
+      if (loadedUser.settings.autoSync) window.setTimeout(() => runSync(true), 250);
     }).catch((error) => notify(`Eroare la încărcare: ${String(error)}`));
   }, []); // initialization only
 
@@ -90,7 +96,12 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const allPrompts = useMemo(() => [...(builtins?.prompts ?? []), ...(user?.customPrompts ?? [])], [builtins, user]);
+  const allPrompts = useMemo(() => {
+    const merged = new Map((builtins?.prompts ?? []).map((item) => [item.id, item]));
+    for (const item of user?.customPrompts ?? []) merged.set(item.id, item);
+    const deleted = new Set(user?.deletedPromptIds ?? []);
+    return [...merged.values()].filter((item) => !deleted.has(item.id));
+  }, [builtins, user]);
   const visible = useMemo(() => {
     const normalized = query.trim().toLocaleLowerCase();
     return allPrompts.filter((item) => {
@@ -118,55 +129,76 @@ export default function App() {
     return () => window.removeEventListener("keydown", copySelected);
   }, [visible, selected, editor, settingsOpen]);
 
-  const updateSettings = async (settings: UserData["settings"]) => {
-    if (!user) return;
-    document.documentElement.dataset.theme = settings.theme;
-    await getCurrentWindow().setAlwaysOnTop(settings.alwaysOnTop);
-    await persist({ ...user, settings });
+  const updateSettings = async (patch: Partial<UserData["settings"]>) => {
+    try {
+      const next = await persist((current) => ({ ...current, settings: { ...current.settings, ...patch } }));
+      document.documentElement.dataset.theme = next.settings.theme;
+      await getCurrentWindow().setAlwaysOnTop(next.settings.alwaysOnTop);
+    } catch (error) { reportError(error); }
   };
 
   const toggleFavorite = async (id: string) => {
-    if (!user) return;
-    const favorites = user.favorites.includes(id) ? user.favorites.filter((item) => item !== id) : [...user.favorites, id];
-    await persist({ ...user, favorites });
+    try {
+      await persist((current) => {
+        if (current.deletedPromptIds?.includes(id)) return current;
+        return { ...current, favorites: current.favorites.includes(id)
+          ? current.favorites.filter((item) => item !== id) : [...current.favorites, id] };
+      });
+    } catch (error) { reportError(error); }
   };
 
   const saveCustom = async (item: PromptItem) => {
-    if (!user) return;
-    const exists = user.customPrompts.some((prompt) => prompt.id === item.id);
-    const customPrompts = exists ? user.customPrompts.map((prompt) => prompt.id === item.id ? item : prompt) : [item, ...user.customPrompts];
-    await persist({ ...user, customPrompts });
-    setEditor(null); setCategory("My Prompts"); notify(exists ? "Prompt actualizat" : "Prompt creat");
+    const snapshot = structuredClone(item);
+    try {
+      await persist((current) => {
+        if (current.deletedPromptIds?.includes(snapshot.id)) {
+          throw new Error("Promptul a fost eliminat între timp. Salvarea a fost oprită.");
+        }
+        const map = new Map(current.customPrompts.map((prompt) => [prompt.id, prompt]));
+        map.set(snapshot.id, snapshot);
+        return { ...current, customPrompts: [...map.values()] };
+      });
+      setEditor(null); setCategory("My Prompts"); notify("Prompt salvat");
+    } catch (error) { reportError(error); }
   };
 
   const duplicate = async (item: PromptItem) => {
-    if (!user) return;
-    const copyItem = { ...item, id: `custom-${crypto.randomUUID()}`, title: `${item.title} — copie`, category: "My Prompts", updatedAt: new Date().toISOString().slice(0, 10) };
-    await persist({ ...user, customPrompts: [copyItem, ...user.customPrompts] });
-    setCategory("My Prompts"); notify("Duplicat în Prompturile mele");
+    const copyItem = { ...structuredClone(item), id: `custom-${crypto.randomUUID()}`, title: `${item.title} — copie`, category: "My Prompts", updatedAt: new Date().toISOString().slice(0, 10) };
+    try {
+      await persist((current) => ({ ...current, customPrompts: [copyItem, ...current.customPrompts] }));
+      setCategory("My Prompts"); notify("Duplicat în Prompturile mele");
+    } catch (error) { reportError(error); }
   };
 
   const remove = async (id: string) => {
-    if (!user || !window.confirm("Ștergi definitiv acest prompt personal?")) return;
-    await persist({ ...user, customPrompts: user.customPrompts.filter((item) => item.id !== id), favorites: user.favorites.filter((item) => item !== id) });
-    notify("Prompt șters");
+    if (!window.confirm("Elimini acest prompt din bibliotecă? Nu va reapărea la sincronizare.")) return;
+    try {
+      await persist((current) => ({ ...current,
+        customPrompts: current.customPrompts.filter((item) => item.id !== id),
+        favorites: current.favorites.filter((item) => item !== id),
+        deletedPromptIds: [...new Set([...(current.deletedPromptIds ?? []), id])]
+      }));
+      notify("Prompt eliminat");
+    } catch (error) { reportError(error); }
   };
 
   const doImport = async () => {
-    if (!user) return;
     try {
       const imported = await importPrompts();
       if (!imported) return;
-      const map = new Map(user.customPrompts.map((item) => [item.id, item]));
-      imported.forEach((item) => map.set(item.id, { ...item, category: item.category || "My Prompts" }));
-      await persist({ ...user, customPrompts: [...map.values()] });
+      await persist((current) => {
+        const map = new Map(current.customPrompts.map((item) => [item.id, item]));
+        imported.forEach((item) => map.set(item.id, { ...item, category: item.category || "My Prompts" }));
+        const ids = new Set(imported.map((item) => item.id));
+        return { ...current, customPrompts: [...map.values()], deletedPromptIds: (current.deletedPromptIds ?? []).filter((id) => !ids.has(id)) };
+      });
       notify(`${imported.length} prompturi importate`);
-    } catch (error) { notify(error instanceof Error ? error.message : "Import eșuat"); }
+    } catch (error) { reportError(error); }
   };
 
   const doExport = async () => {
     if (!user) return;
-    try { if (await exportPrompts(user.customPrompts)) notify("Export finalizat"); }
+    try { if (await exportPrompts(user.customPrompts)) notify("Prompturi personale exportate; nu este un backup complet"); }
     catch { notify("Exportul a eșuat"); }
   };
 
@@ -192,7 +224,7 @@ export default function App() {
         <nav aria-label="Categorii">
           <span className="nav-heading">Bibliotecă</span>
           {categories.map((item) => {
-            const count = item.name === "Favorites" ? user.favorites.length : item.name === "My Prompts" ? user.customPrompts.length : allPrompts.filter((prompt) => prompt.category === item.name).length;
+            const count = item.name === "Favorites" ? allPrompts.filter((prompt) => user.favorites.includes(prompt.id)).length : item.name === "My Prompts" ? allPrompts.filter((prompt) => user.customPrompts.some((custom) => custom.id === prompt.id)).length : allPrompts.filter((prompt) => prompt.category === item.name).length;
             return <button key={item.name} className={category === item.name ? "active" : ""} onClick={() => setCategory(item.name)}>{item.icon}<span>{item.label}</span><small>{count}</small></button>;
           })}
         </nav>
@@ -208,8 +240,7 @@ export default function App() {
         </header>
         <section className="prompt-grid" aria-live="polite">
           {visible.map((item, index) => {
-            const custom = user.customPrompts.some((prompt) => prompt.id === item.id);
-            return <PromptCard key={item.id} item={item} custom={custom} favorite={user.favorites.includes(item.id)} selected={selected === index} onSelect={() => setSelected(index)} onCopy={copy} onFavorite={() => toggleFavorite(item.id)} onEdit={() => setEditor(item)} onDuplicate={() => duplicate(item)} onDelete={() => remove(item.id)} />;
+            return <PromptCard key={item.id} item={item} favorite={user.favorites.includes(item.id)} selected={selected === index} onSelect={() => setSelected(index)} onCopy={copy} onFavorite={() => toggleFavorite(item.id)} onEdit={() => setEditor(item)} onDuplicate={() => duplicate(item)} onDelete={() => remove(item.id)} />;
           })}
           {!visible.length && <div className="empty-state"><Sparkles /><h2>Niciun prompt aici</h2><p>Schimbă filtrul sau creează un prompt adaptat fluxului tău din CapCut.</p><button className="primary-button" onClick={() => setEditor("new")}><Plus size={17} /> Creează primul prompt</button></div>}
         </section>

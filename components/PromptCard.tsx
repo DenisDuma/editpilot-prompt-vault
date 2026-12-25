@@ -4,7 +4,6 @@ import type { PromptItem } from "../types/prompt";
 interface Props {
   item: PromptItem;
   favorite: boolean;
-  custom: boolean;
   selected: boolean;
   onSelect: () => void;
   onCopy: (text: string, kind: "prompt" | "fix") => void;
@@ -28,6 +27,7 @@ export function PromptCard(props: Props) {
         props.onCopy(item.prompt, "prompt");
       }}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
         if (event.key === "Enter") { event.preventDefault(); props.onCopy(item.prompt, "prompt"); }
       }}
     >
@@ -49,8 +49,8 @@ export function PromptCard(props: Props) {
         <button className="secondary-button" onClick={() => props.onCopy(item.fix, "fix")} title={item.fix}><Wrench size={16} /> Copiază fix</button>
         <div className="card-menu">
           <button className="icon-button" onClick={props.onDuplicate} aria-label="Duplică în Prompturile mele" title="Duplică"><CopyPlus size={17} /></button>
-          {props.custom && <button className="icon-button" onClick={props.onEdit} aria-label="Editează" title="Editează"><Pencil size={17} /></button>}
-          {props.custom && <button className="icon-button danger" onClick={props.onDelete} aria-label="Șterge" title="Șterge"><Trash2 size={17} /></button>}
+          <button className="icon-button" onClick={props.onEdit} aria-label="Editează" title="Editează"><Pencil size={17} /></button>
+          <button className="icon-button danger" onClick={props.onDelete} aria-label="Șterge" title="Șterge"><Trash2 size={17} /></button>
         </div>
       </footer>
     </article>
